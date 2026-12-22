@@ -8,6 +8,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Tools\StoreScanRequest;
 use App\Models\Tools\Scan;
 use App\Services\Tools\PageFetcher;
+use App\Services\Tools\PageSpeed;
 use App\Services\Tools\ScanRunner;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Str;
@@ -60,8 +61,9 @@ final class ScanController extends Controller
             return response()->json(['message' => 'Scan not found'], 404);
         }
 
-        // Scans created before results were stored: scan once more and keep the results.
-        if ($scan->results === null) {
+        // Scans created before results were stored (or stored in an older format):
+        // scan once more and keep the results.
+        if ($scan->results === null || ! isset($scan->results['checks'])) {
             set_time_limit(self::MAX_EXECUTION_SECONDS);
 
             $userAgent = array_key_exists($scan->user_agent, PageFetcher::USER_AGENTS) ? $scan->user_agent : 'default';
@@ -72,6 +74,39 @@ final class ScanController extends Controller
             }
         }
 
+        return $this->scanResponse($scan);
+    }
+
+    /**
+     * Run Google PageSpeed Insights once for the scanned page and store the result.
+     */
+    public function pageSpeed(string $scan_uuid, PageSpeed $pageSpeed): JsonResponse
+    {
+        $scan = Scan::where('uuid', $scan_uuid)->first();
+
+        if ($scan === null || $scan->results === null) {
+            return response()->json(['message' => 'Scan not found'], 404);
+        }
+
+        if (! isset($scan->results['pagespeed'])) {
+            set_time_limit(self::MAX_EXECUTION_SECONDS);
+
+            $page = $scan->results['page'] ?? null;
+            $url = is_array($page) && is_string($page['url'] ?? null) ? $page['url'] : $scan->url;
+            $result = $pageSpeed->run($url);
+
+            if ($result === null) {
+                return response()->json(['message' => 'The speed test could not be run. Please try again later.'], 502);
+            }
+
+            $scan->update(['results' => [...$scan->results, 'pagespeed' => $result]]);
+        }
+
+        return $this->scanResponse($scan);
+    }
+
+    private function scanResponse(Scan $scan): JsonResponse
+    {
         return response()->json([
             'scan' => [
                 'url' => $scan->url,

@@ -18,6 +18,7 @@ Route::group(['prefix' => 'v1'], function () {
 
         Route::post('scans', [ScanController::class, 'store'])->middleware('throttle:tools-scan');
         Route::get('scans/{scan_uuid}', [ScanController::class, 'show']);
+        Route::post('scans/{scan_uuid}/pagespeed', [ScanController::class, 'pageSpeed'])->middleware('throttle:tools-scan');
     });
 
     // MACHIAVELLI
