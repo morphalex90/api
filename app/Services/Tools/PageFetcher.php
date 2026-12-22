@@ -6,6 +6,9 @@ namespace App\Services\Tools;
 
 use GuzzleHttp\Exception\TransferException;
 use Illuminate\Http\Client\HttpClientException;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Pool;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use League\Uri\BaseUri;
 use Psr\Http\Message\ResponseInterface;
@@ -27,6 +30,11 @@ final class PageFetcher
     public const TIMEOUT_SECONDS = 10;
 
     public const CONNECT_TIMEOUT_SECONDS = 5;
+
+    /** Per request when checking many links/images at once. */
+    public const POOL_TIMEOUT_SECONDS = 5;
+
+    public const POOL_CONCURRENCY = 10;
 
     public const USER_AGENT = 'ToolsSeoScanner/1.0 (+https://tools.morpheus90.com)';
 
@@ -71,11 +79,12 @@ final class PageFetcher
     }
 
     /**
-     * GET a URL. Basic auth credentials are only sent to the original host, never to redirect targets.
+     * GET a URL, following (and re-checking) redirects. Basic auth credentials are only
+     * sent to the original host, never to redirect targets.
      *
      * @param  array{0: string, 1: string}|null  $basicAuth
      * @param  key-of<self::USER_AGENTS>  $userAgent
-     * @return array{status: int, content_type: string, body: string, url: string}|null null when the URL is not allowed or not reachable
+     * @return array{status: int, content_type: string, body: string, url: string, headers: array<string, string>, redirects: list<array{url: string, status: int}>, time_ms: int}|null null when the URL is not allowed or not reachable
      */
     public function get(string $url, ?array $basicAuth = null, string $userAgent = 'default'): ?array
     {
@@ -95,13 +104,126 @@ final class PageFetcher
     }
 
     /**
+     * Request many URLs concurrently, without following redirects (a redirect is reported
+     * as its 3xx status). URLs that are not allowed or not reachable map to null.
+     * HEAD requests refused by the server (405/501) are retried with GET.
+     *
+     * @param  list<string>  $urls
+     * @param  'HEAD'|'GET'  $method
+     * @param  key-of<self::USER_AGENTS>  $userAgent
+     * @return array<string, array{status: int, content_type: string, content_length: int|null, location: string, body: string}|null>
+     */
+    public function many(array $urls, string $method = 'HEAD', string $userAgent = 'default'): array
+    {
+        $results = [];
+        $targets = [];
+
+        foreach (array_unique($urls) as $url) {
+            $target = $this->resolvePublicTarget($url);
+            $results[$url] = null;
+
+            if ($target !== null) {
+                $targets[$url] = $target;
+            }
+        }
+
+        $retryWithGet = [];
+
+        foreach ($this->pool($targets, $method, $userAgent) as $url => $response) {
+            $results[$url] = $response;
+
+            if ($method === 'HEAD' && $response !== null && in_array($response['status'], [405, 501], true)) {
+                $retryWithGet[$url] = $targets[$url];
+            }
+        }
+
+        foreach ($this->pool($retryWithGet, 'GET', $userAgent) as $url => $response) {
+            $results[$url] = $response;
+        }
+
+        return $results;
+    }
+
+    /**
+     * @param  array<string, array{host: string, port: int, ip: string|null}>  $targets
+     * @param  key-of<self::USER_AGENTS>  $userAgent
+     * @return array<string, array{status: int, content_type: string, content_length: int|null, location: string, body: string}|null>
+     */
+    private function pool(array $targets, string $method, string $userAgent): array
+    {
+        if ($targets === []) {
+            return [];
+        }
+
+        $responses = Http::pool(function (Pool $pool) use ($targets, $method, $userAgent): void {
+            foreach ($targets as $url => $target) {
+                $this->configure($pool->as($url), $target, $userAgent, self::POOL_TIMEOUT_SECONDS)->send($method, $url);
+            }
+        }, self::POOL_CONCURRENCY);
+
+        $results = [];
+
+        foreach ($targets as $url => $target) {
+            $response = $responses[$url] ?? null;
+
+            $results[$url] = $response instanceof Response ? [
+                'status' => $response->status(),
+                'content_type' => $response->header('Content-Type'),
+                'content_length' => $response->header('Content-Length') !== '' ? (int) $response->header('Content-Length') : null,
+                'location' => $response->header('Location'),
+                'body' => $method === 'HEAD' ? '' : $response->body(),
+            ] : null;
+        }
+
+        return $results;
+    }
+
+    /**
+     * Shared request settings: pinned DNS, https only, no automatic redirects, size limit.
+     *
+     * @param  array{host: string, port: int, ip: string|null}  $target
+     * @param  key-of<self::USER_AGENTS>  $userAgent
+     */
+    private function configure(PendingRequest $request, array $target, string $userAgent, int $timeout): PendingRequest
+    {
+        $curlOptions = [];
+
+        // Pin the connection to the IP we just validated (prevents DNS rebinding).
+        if ($target['ip'] !== null) {
+            $curlOptions[CURLOPT_RESOLVE] = [$target['host'] . ':' . $target['port'] . ':' . $target['ip']];
+        }
+
+        return $request->withUserAgent(self::USER_AGENTS[$userAgent])
+            ->timeout($timeout)
+            ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
+            ->withoutRedirecting()
+            ->withOptions([
+                'protocols' => ['https'],
+                'curl' => $curlOptions,
+                // Throwing aborts the transfer: refuse oversized bodies, announced or not.
+                'on_headers' => function (ResponseInterface $response): void {
+                    if ((int) $response->getHeaderLine('Content-Length') > self::MAX_BYTES) {
+                        throw new RuntimeException('Response too large.');
+                    }
+                },
+                'progress' => function (int $downloadTotal, int $downloaded): void {
+                    if ($downloaded > self::MAX_BYTES) {
+                        throw new RuntimeException('Response too large.');
+                    }
+                },
+            ]);
+    }
+
+    /**
      * @param  array{0: string, 1: string}|null  $basicAuth
      * @param  key-of<self::USER_AGENTS>  $userAgent
-     * @return array{status: int, content_type: string, body: string, url: string}|null
+     * @return array{status: int, content_type: string, body: string, url: string, headers: array<string, string>, redirects: list<array{url: string, status: int}>, time_ms: int}|null
      */
     private function send(string $method, string $url, ?array $basicAuth = null, string $userAgent = 'default'): ?array
     {
         $originalHost = mb_strtolower((string) parse_url($url, PHP_URL_HOST));
+        $redirects = [];
+        $startedAt = hrtime(true);
 
         for ($hop = 0; $hop <= self::MAX_REDIRECTS; $hop++) {
             $target = $this->resolvePublicTarget($url);
@@ -110,32 +232,7 @@ final class PageFetcher
                 return null;
             }
 
-            $curlOptions = [];
-
-            // Pin the connection to the IP we just validated (prevents DNS rebinding).
-            if ($target['ip'] !== null) {
-                $curlOptions[CURLOPT_RESOLVE] = [$target['host'] . ':' . $target['port'] . ':' . $target['ip']];
-            }
-
-            $request = Http::withUserAgent(self::USER_AGENTS[$userAgent])
-                ->timeout(self::TIMEOUT_SECONDS)
-                ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
-                ->withoutRedirecting()
-                ->withOptions([
-                    'protocols' => ['https'],
-                    'curl' => $curlOptions,
-                    // Throwing aborts the transfer: refuse oversized bodies, announced or not.
-                    'on_headers' => function (ResponseInterface $response): void {
-                        if ((int) $response->getHeaderLine('Content-Length') > self::MAX_BYTES) {
-                            throw new RuntimeException('Response too large.');
-                        }
-                    },
-                    'progress' => function (int $downloadTotal, int $downloaded): void {
-                        if ($downloaded > self::MAX_BYTES) {
-                            throw new RuntimeException('Response too large.');
-                        }
-                    },
-                ]);
+            $request = $this->configure(Http::createPendingRequest(), $target, $userAgent, self::TIMEOUT_SECONDS);
 
             if ($basicAuth !== null && $target['host'] === $originalHost) {
                 $request = $request->withBasicAuth($basicAuth[0], $basicAuth[1]);
@@ -150,6 +247,7 @@ final class PageFetcher
             $location = $response->header('Location');
 
             if ($response->redirect() && $location !== '') {
+                $redirects[] = ['url' => $url, 'status' => $response->status()];
                 $url = self::absoluteUrl($url, $location);
 
                 continue;
@@ -160,6 +258,12 @@ final class PageFetcher
                 'content_type' => $response->header('Content-Type'),
                 'body' => $method === 'HEAD' ? '' : $response->body(),
                 'url' => $url,
+                'headers' => [
+                    'x-robots-tag' => implode(', ', $response->toPsrResponse()->getHeader('X-Robots-Tag')),
+                    'strict-transport-security' => $response->header('Strict-Transport-Security'),
+                ],
+                'redirects' => $redirects,
+                'time_ms' => intdiv(hrtime(true) - $startedAt, 1_000_000),
             ];
         }
 

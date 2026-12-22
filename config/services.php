@@ -37,6 +37,11 @@ return [
         ],
     ],
 
+    'pagespeed' => [
+        // Optional: without a key Google allows only a small number of tests per day.
+        'key' => env('PAGESPEED_API_KEY'),
+    ],
+
     'machiavelli' => [
         'pin_hash' => env('MACHIAVELLI_PIN_HASH'),
     ],

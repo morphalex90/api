@@ -146,12 +146,12 @@ test('stores the results so viewing a scan never refetches the site', function (
     fakeSite('<html><body><h1>Title</h1></body></html>');
 
     $uuid = createScan();
-    Http::assertSentCount(3); // page, robots.txt, sitemap.xml
+    $sent = count(Http::recorded());
 
     $this->getJson("/api/v1/tools/scans/{$uuid}")->assertOk()->assertJsonPath('results.headings.count', 1);
     $this->getJson("/api/v1/tools/scans/{$uuid}")->assertOk();
 
-    Http::assertSentCount(3);
+    expect(Http::recorded())->toHaveCount($sent);
 });
 
 test('scans older scans without stored results once, then keeps them', function () {
@@ -159,9 +159,10 @@ test('scans older scans without stored results once, then keeps them', function 
     $scan = Scan::factory()->create(['url' => SCAN_SITE . '/page', 'results' => null]);
 
     $this->getJson("/api/v1/tools/scans/{$scan->uuid}")->assertOk()->assertJsonPath('results.headings.count', 1);
+    $sent = count(Http::recorded());
     $this->getJson("/api/v1/tools/scans/{$scan->uuid}")->assertOk();
 
-    Http::assertSentCount(3);
+    expect(Http::recorded())->toHaveCount($sent);
     expect($scan->fresh()->results)->not->toBeNull();
 });
 
@@ -223,10 +224,13 @@ test('fetches the page, robots.txt and sitemap as the chosen user agent', functi
 
     $this->getJson("/api/v1/tools/scans/{$uuid}")->assertJsonPath('scan.user_agent', 'googlebot_smartphone');
 
-    Http::assertSentCount(3);
-    Http::assertSent(fn ($request) => str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1')
-        && str_contains($request->header('User-Agent')[0], 'Mobile'));
-    Http::assertNotSent(fn ($request) => ! str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1'));
+    foreach (['/robots.txt', '/sitemap.xml'] as $path) {
+        Http::assertSent(fn ($request) => $request->url() === SCAN_SITE . $path && str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1'));
+    }
+    $pageAgents = collect(Http::recorded())->filter(fn ($pair) => $pair[0]->url() === SCAN_SITE . '/page')->map(fn ($pair) => $pair[0]->header('User-Agent')[0] ?? '')->values();
+    // First the chosen user agent, then a browser for the comparison
+    expect($pageAgents[0])->toContain('Googlebot/2.1')->toContain('Mobile')
+        ->and($pageAgents[1])->toBe(PageFetcher::USER_AGENTS['mobile']);
 });
 
 test('uses the scanner user agent by default', function () {
