@@ -37,4 +37,8 @@ return [
         ],
     ],
 
+    'machiavelli' => [
+        'pin_hash' => env('MACHIAVELLI_PIN_HASH'),
+    ],
+
 ];
