@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use App\Models\Tools\Scan;
+use App\Services\Tools\PageFetcher;
+use App\Services\Tools\ScanRunner;
 use Illuminate\Support\Facades\Http;
 
 // Public IP literal: no DNS lookup needed in tests.
@@ -23,7 +25,9 @@ function fakeSite(string $html, array $extra = []): void
         SCAN_SITE . '/robots.txt' => Http::response("User-agent: *\n</pre><img src=x onerror=alert(1)>", 200),
         SCAN_SITE . '/sitemap.xml' => Http::response('<?xml version="1.0"?><urlset><url><loc>' . SCAN_SITE . '/</loc></url></urlset>', 200),
         SCAN_SITE . '/page' => Http::response($html, 200),
-    ], $extra));
+    ], $extra, [
+        '*' => Http::response('', 404),
+    ]));
 }
 
 function createScan(): string
@@ -113,44 +117,81 @@ test('step responses are plain data, never html', function () {
 
     $uuid = createScan();
 
-    $links = $this->getJson("/api/v1/tools/scans/{$uuid}/step_links")->assertOk()->assertJsonPath('count', 2);
-    $links->assertJsonPath('response.0.href', SCAN_SITE . '/about')
-        ->assertJsonPath('response.0.internal_text', 'About us')
-        ->assertJsonPath('response.1.internal_text', '')
-        ->assertJsonPath('response.1.image', SCAN_SITE . '/pic%22onerror=%22alert(1).png')
-        ->assertJsonPath('response.1.error_class', 'notitle');
+    $scan = $this->getJson("/api/v1/tools/scans/{$uuid}")->assertOk();
 
-    $this->getJson("/api/v1/tools/scans/{$uuid}/step_images")
-        ->assertJsonPath('response.1.data_src', '/lazy.png')
-        ->assertJsonPath('response.1.image', SCAN_SITE . '/a.png');
+    $scan->assertJsonPath('results.links.count', 2)
+        ->assertJsonPath('results.links.response.0.href', SCAN_SITE . '/about')
+        ->assertJsonPath('results.links.response.0.internal_text', 'About us')
+        ->assertJsonPath('results.links.response.1.internal_text', '')
+        ->assertJsonPath('results.links.response.1.image', SCAN_SITE . '/pic%22onerror=%22alert(1).png')
+        ->assertJsonPath('results.links.response.1.title', 'Missing title tag')
+        ->assertJsonPath('results.images.response.1.data_src', '/lazy.png')
+        ->assertJsonPath('results.images.response.1.image', SCAN_SITE . '/a.png')
+        ->assertJsonPath('results.headings.response.0.type', 'H2')
+        ->assertJsonPath('results.headings.response.1.type', 'H1')
+        ->assertJsonPath('results.meta.count', 2)
+        ->assertJsonPath('results.meta.response.0', ['type' => 'name', 'label' => 'description', 'content' => 'Desc', 'color' => ''])
+        ->assertJsonPath('results.meta.response.1.color', 'green')
+        ->assertJsonPath('results.others.response.0.value', SCAN_SITE . '/page')
+        ->assertJsonPath('results.others.response.0.color', 'green')
+        ->assertJsonPath('results.robots.found', true)
+        ->assertJsonPath('results.robots.content', "User-agent: *\n</pre><img src=x onerror=alert(1)>")
+        ->assertJsonPath('results.sitemap.found', true)
+        ->assertJsonPath('results.sitemap.valid', true);
 
-    $this->getJson("/api/v1/tools/scans/{$uuid}/step_headings")
-        ->assertJsonPath('response.0.type', 'H2')
-        ->assertJsonPath('response.1.type', 'H1');
+    expect($scan->json('results.sitemap.content'))->toContain('<loc>' . SCAN_SITE . '/</loc>');
+});
 
-    $this->getJson("/api/v1/tools/scans/{$uuid}/step_meta")
-        ->assertJsonPath('count', 2)
-        ->assertJsonPath('response.0', ['type' => 'name', 'label' => 'description', 'content' => 'Desc', 'color' => ''])
-        ->assertJsonPath('response.1.color', 'green');
+test('stores the results so viewing a scan never refetches the site', function () {
+    fakeSite('<html><body><h1>Title</h1></body></html>');
 
-    $this->getJson("/api/v1/tools/scans/{$uuid}/step_others")
-        ->assertJsonPath('response.0.value', SCAN_SITE . '/page')
-        ->assertJsonPath('response.0.color', 'green');
+    $uuid = createScan();
+    Http::assertSentCount(3); // page, robots.txt, sitemap.xml
 
-    $this->getJson("/api/v1/tools/scans/{$uuid}/step_robots")
-        ->assertJsonPath('response.found', true)
-        ->assertJsonPath('response.content', "User-agent: *\n</pre><img src=x onerror=alert(1)>");
+    $this->getJson("/api/v1/tools/scans/{$uuid}")->assertOk()->assertJsonPath('results.headings.count', 1);
+    $this->getJson("/api/v1/tools/scans/{$uuid}")->assertOk();
 
-    $sitemap = $this->getJson("/api/v1/tools/scans/{$uuid}/step_sitemap")
-        ->assertJsonPath('response.found', true)
-        ->assertJsonPath('response.valid', true);
-    expect($sitemap->json('response.content'))->toContain('<loc>' . SCAN_SITE . '/</loc>');
+    Http::assertSentCount(3);
+});
+
+test('scans older scans without stored results once, then keeps them', function () {
+    fakeSite('<html><body><h1>Title</h1></body></html>');
+    $scan = Scan::factory()->create(['url' => SCAN_SITE . '/page', 'results' => null]);
+
+    $this->getJson("/api/v1/tools/scans/{$scan->uuid}")->assertOk()->assertJsonPath('results.headings.count', 1);
+    $this->getJson("/api/v1/tools/scans/{$scan->uuid}")->assertOk();
+
+    Http::assertSentCount(3);
+    expect($scan->fresh()->results)->not->toBeNull();
+});
+
+test('caps very long lists but reports the real count', function () {
+    fakeSite('<html><body>' . str_repeat('<h2>x</h2>', ScanRunner::MAX_ITEMS + 5) . '</body></html>');
+
+    $uuid = createScan();
+
+    $this->getJson("/api/v1/tools/scans/{$uuid}")
+        ->assertJsonPath('results.headings.count', ScanRunner::MAX_ITEMS + 5)
+        ->assertJsonCount(ScanRunner::MAX_ITEMS, 'results.headings.response');
+});
+
+test('never stores basic auth credentials', function () {
+    fakeSite('<html></html>');
+
+    $this->postJson('/api/v1/tools/scans', [
+        'url' => SCAN_SITE . '/page',
+        'auth_username' => 'user',
+        'auth_password' => 'secret-password',
+    ])->assertOk();
+
+    expect(json_encode(Scan::first()->getAttributes()))->not->toContain('secret-password');
 });
 
 test('does not send basic auth credentials to another host', function () {
     Http::fake([
         SCAN_SITE . '/page' => Http::response('', 302, ['Location' => 'https://93.184.216.35/page']),
         'https://93.184.216.35/page' => Http::response('<html></html>', 200),
+        '*' => Http::response('', 404),
     ]);
 
     $this->postJson('/api/v1/tools/scans', [
@@ -171,4 +212,39 @@ test('rate limits scan creation', function () {
     }
 
     $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page'])->assertTooManyRequests();
+});
+
+test('fetches the page, robots.txt and sitemap as the chosen user agent', function () {
+    fakeSite('<html></html>');
+
+    $uuid = $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page', 'user_agent' => 'googlebot_smartphone'])
+        ->assertOk()
+        ->json('uuid');
+
+    $this->getJson("/api/v1/tools/scans/{$uuid}")->assertJsonPath('scan.user_agent', 'googlebot_smartphone');
+
+    Http::assertSentCount(3);
+    Http::assertSent(fn ($request) => str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1')
+        && str_contains($request->header('User-Agent')[0], 'Mobile'));
+    Http::assertNotSent(fn ($request) => ! str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1'));
+});
+
+test('uses the scanner user agent by default', function () {
+    fakeSite('<html></html>');
+
+    createScan();
+
+    Http::assertSent(fn ($request) => ($request->header('User-Agent')[0] ?? '') === PageFetcher::USER_AGENT);
+});
+
+test('rejects unknown user agents', function () {
+    $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page', 'user_agent' => 'curl/8'])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('user_agent');
+});
+
+test('requires both username and password for basic auth', function () {
+    $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page', 'auth_username' => 'user'])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('auth_password');
 });
