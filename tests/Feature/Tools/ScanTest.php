@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Models\Tools\Scan;
+use App\Services\Tools\PageFetcher;
 use Illuminate\Support\Facades\Http;
 
 // Public IP literal: no DNS lookup needed in tests.
@@ -171,4 +172,41 @@ test('rate limits scan creation', function () {
     }
 
     $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page'])->assertTooManyRequests();
+});
+
+test('fetches the page, robots.txt and sitemap as the chosen user agent', function () {
+    fakeSite('<html></html>');
+
+    $uuid = $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page', 'user_agent' => 'googlebot_smartphone'])
+        ->assertOk()
+        ->json('uuid');
+
+    $this->getJson("/api/v1/tools/scans/{$uuid}")->assertJsonPath('scan.user_agent', 'googlebot_smartphone');
+    $this->getJson("/api/v1/tools/scans/{$uuid}/step_robots")->assertOk();
+    $this->getJson("/api/v1/tools/scans/{$uuid}/step_sitemap")->assertOk();
+
+    Http::assertSentCount(3);
+    Http::assertSent(fn ($request) => str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1')
+        && str_contains($request->header('User-Agent')[0], 'Mobile'));
+    Http::assertNotSent(fn ($request) => ! str_contains($request->header('User-Agent')[0] ?? '', 'Googlebot/2.1'));
+});
+
+test('uses the scanner user agent by default', function () {
+    fakeSite('<html></html>');
+
+    createScan();
+
+    Http::assertSent(fn ($request) => ($request->header('User-Agent')[0] ?? '') === PageFetcher::USER_AGENT);
+});
+
+test('rejects unknown user agents', function () {
+    $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page', 'user_agent' => 'curl/8'])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('user_agent');
+});
+
+test('requires both username and password for basic auth', function () {
+    $this->postJson('/api/v1/tools/scans', ['url' => SCAN_SITE . '/page', 'auth_username' => 'user'])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('auth_password');
 });

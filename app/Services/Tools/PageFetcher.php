@@ -30,6 +30,18 @@ final class PageFetcher
 
     public const USER_AGENT = 'ToolsSeoScanner/1.0 (+https://tools.morpheus90.com)';
 
+    /**
+     * Identities the scanner can visit a page as. Sites may serve crawlers or mobile
+     * devices different content, which is worth comparing for SEO.
+     */
+    public const USER_AGENTS = [
+        'default' => self::USER_AGENT,
+        'googlebot_smartphone' => 'Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+        'googlebot_desktop' => 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Googlebot/2.1; +http://www.google.com/bot.html) Chrome/131.0.0.0 Safari/537.36',
+        'mobile' => 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+        'desktop' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    ];
+
     /** Ranges not covered by IpUtils::PRIVATE_SUBNETS that must never be reached. */
     private const BLOCKED_SUBNETS = [
         '100.64.0.0/10',  // carrier-grade NAT
@@ -62,11 +74,12 @@ final class PageFetcher
      * GET a URL. Basic auth credentials are only sent to the original host, never to redirect targets.
      *
      * @param  array{0: string, 1: string}|null  $basicAuth
+     * @param  key-of<self::USER_AGENTS>  $userAgent
      * @return array{status: int, content_type: string, body: string, url: string}|null null when the URL is not allowed or not reachable
      */
-    public function get(string $url, ?array $basicAuth = null): ?array
+    public function get(string $url, ?array $basicAuth = null, string $userAgent = 'default'): ?array
     {
-        return $this->send('GET', $url, $basicAuth);
+        return $this->send('GET', $url, $basicAuth, $userAgent);
     }
 
     /**
@@ -83,9 +96,10 @@ final class PageFetcher
 
     /**
      * @param  array{0: string, 1: string}|null  $basicAuth
+     * @param  key-of<self::USER_AGENTS>  $userAgent
      * @return array{status: int, content_type: string, body: string, url: string}|null
      */
-    private function send(string $method, string $url, ?array $basicAuth = null): ?array
+    private function send(string $method, string $url, ?array $basicAuth = null, string $userAgent = 'default'): ?array
     {
         $originalHost = mb_strtolower((string) parse_url($url, PHP_URL_HOST));
 
@@ -103,7 +117,7 @@ final class PageFetcher
                 $curlOptions[CURLOPT_RESOLVE] = [$target['host'] . ':' . $target['port'] . ':' . $target['ip']];
             }
 
-            $request = Http::withUserAgent(self::USER_AGENT)
+            $request = Http::withUserAgent(self::USER_AGENTS[$userAgent])
                 ->timeout(self::TIMEOUT_SECONDS)
                 ->connectTimeout(self::CONNECT_TIMEOUT_SECONDS)
                 ->withoutRedirecting()

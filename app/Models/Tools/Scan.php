@@ -26,5 +26,6 @@ final class Scan extends Model
         'uuid',
         'url',
         'ip_address',
+        'user_agent',
     ];
 }

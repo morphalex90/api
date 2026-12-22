@@ -36,7 +36,8 @@ final class ScanController extends Controller
     {
         $url = $request->string('url')->toString();
         $basicAuth = $request->basicAuth();
-        $response = $this->fetcher->get($url, $basicAuth);
+        $userAgent = $request->userAgent();
+        $response = $this->fetcher->get($url, $basicAuth, $userAgent);
 
         if ($response === null || $response['status'] !== 200) {
             return response()->json(['message' => 'Page is not reachable'], 404);
@@ -48,6 +49,7 @@ final class ScanController extends Controller
             'url' => $url,
             'uuid' => $uuid,
             'ip_address' => $request->ip(),
+            'user_agent' => $userAgent,
         ]);
 
         // Prime the cache so the step endpoints do not refetch the page.
@@ -55,6 +57,7 @@ final class ScanController extends Controller
         Cache::put($this->cacheKey($uuid), [
             'html' => $response['body'],
             'url' => $response['url'],
+            'user_agent' => $userAgent,
             'auth' => $basicAuth === null ? null : Crypt::encrypt($basicAuth),
         ], now()->addMinutes(self::CACHE_MINUTES));
 
@@ -63,7 +66,7 @@ final class ScanController extends Controller
 
     public function show(string $scan_uuid): JsonResponse
     {
-        $scan = Scan::where('uuid', $scan_uuid)->select('url', 'created_at')->first();
+        $scan = Scan::where('uuid', $scan_uuid)->select('url', 'user_agent', 'created_at')->first();
 
         if ($scan === null) {
             return response()->json(['message' => 'Scan not found'], 404);
@@ -210,7 +213,7 @@ final class ScanController extends Controller
             return response()->json(['response' => ['found' => false, 'status' => null, 'content' => '']]);
         }
 
-        $response = $this->fetcher->get($this->baseUrl($page['url']) . '/robots.txt', $page['auth']);
+        $response = $this->fetcher->get($this->baseUrl($page['url']) . '/robots.txt', $page['auth'], $page['user_agent']);
         $found = $response !== null && $response['status'] === 200;
 
         return response()->json(['response' => [
@@ -228,7 +231,7 @@ final class ScanController extends Controller
             return response()->json(['response' => ['found' => false, 'status' => null, 'valid' => false, 'content' => '']]);
         }
 
-        $response = $this->fetcher->get($this->baseUrl($page['url']) . '/sitemap.xml', $page['auth']);
+        $response = $this->fetcher->get($this->baseUrl($page['url']) . '/sitemap.xml', $page['auth'], $page['user_agent']);
 
         if ($response === null || $response['status'] !== 200) {
             return response()->json(['response' => [
@@ -406,29 +409,30 @@ final class ScanController extends Controller
     /**
      * Load the scan's page (from cache, or fetched again once it expired) and parse it.
      *
-     * @return array{dom: DOMDocument, url: string, auth: array{0: string, 1: string}|null}|null
+     * @return array{dom: DOMDocument, url: string, user_agent: key-of<PageFetcher::USER_AGENTS>, auth: array{0: string, 1: string}|null}|null
      */
     private function getPage(string $scan_uuid): ?array
     {
         $cacheKey = $this->cacheKey($scan_uuid);
 
-        /** @var array{html: string, url: string, auth: string|null}|null $cached */
+        /** @var array{html: string, url: string, user_agent: key-of<PageFetcher::USER_AGENTS>, auth: string|null}|null $cached */
         $cached = Cache::get($cacheKey);
 
         if ($cached === null) {
-            $scan = Scan::where('uuid', $scan_uuid)->select('url')->first();
+            $scan = Scan::where('uuid', $scan_uuid)->select('url', 'user_agent')->first();
 
             if ($scan === null) {
                 return null;
             }
 
-            $response = $this->fetcher->get($scan->url);
+            $userAgent = array_key_exists((string) $scan->user_agent, PageFetcher::USER_AGENTS) ? (string) $scan->user_agent : 'default';
+            $response = $this->fetcher->get($scan->url, null, $userAgent);
 
             if ($response === null || $response['status'] !== 200) {
                 return null;
             }
 
-            $cached = ['html' => $response['body'], 'url' => $response['url'], 'auth' => null];
+            $cached = ['html' => $response['body'], 'url' => $response['url'], 'user_agent' => $userAgent, 'auth' => null];
             Cache::put($cacheKey, $cached, now()->addMinutes(self::CACHE_MINUTES));
         }
 
@@ -438,7 +442,7 @@ final class ScanController extends Controller
         /** @var array{0: string, 1: string}|null $auth */
         $auth = $cached['auth'] === null ? null : Crypt::decrypt($cached['auth']);
 
-        return ['dom' => $dom, 'url' => $cached['url'], 'auth' => $auth];
+        return ['dom' => $dom, 'url' => $cached['url'], 'user_agent' => $cached['user_agent'], 'auth' => $auth];
     }
 
     private function baseUrl(string $url): string
@@ -450,10 +454,10 @@ final class ScanController extends Controller
     }
 
     /**
-     * Versioned: the cached payload shape changed (credentials are now encrypted).
+     * Versioned: bump whenever the cached payload shape changes.
      */
     private function cacheKey(string $scan_uuid): string
     {
-        return 'tools:scan:' . $scan_uuid . ':page:v2';
+        return 'tools:scan:' . $scan_uuid . ':page:v3';
     }
 }
