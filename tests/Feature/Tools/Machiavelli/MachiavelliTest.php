@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Http\Middleware\MachiavelliPin;
 use App\Models\Tools\Machiavelli\Game;
 use App\Models\Tools\Machiavelli\Player;
 use Illuminate\Support\Facades\Hash;
@@ -272,4 +273,33 @@ test('remembers a verified PIN only until the PIN changes', function () {
     config(['services.machiavelli.pin_hash' => $newPinHash]);
     $this->postJson('/api/v1/tools/machiavelli/unlock')->assertUnauthorized();
     $this->withHeader('X-Machiavelli-Pin', 'new-pin')->postJson('/api/v1/tools/machiavelli/unlock')->assertNoContent();
+});
+
+test('locks out everyone after too many wrong PINs across all IPs', function () {
+    // Wrong PINs from many different real IPs, each under the per-IP limit
+    foreach (range(1, MachiavelliPin::GLOBAL_MAX_FAILED_ATTEMPTS) as $attempt) {
+        $this->withServerVariables(['REMOTE_ADDR' => '173.245.48.10'])
+            ->withHeaders(['X-Machiavelli-Pin' => "wrong{$attempt}", 'X-Forwarded-For' => '203.0.113.' . intdiv($attempt, 5)])
+            ->postJson('/api/v1/tools/machiavelli/unlock')
+            ->assertUnauthorized();
+    }
+
+    $this->withServerVariables(['REMOTE_ADDR' => '173.245.48.10'])
+        ->withHeaders(['X-Machiavelli-Pin' => '2468', 'X-Forwarded-For' => '198.51.100.1'])
+        ->postJson('/api/v1/tools/machiavelli/unlock')
+        ->assertTooManyRequests();
+});
+
+test('accepts player ids sent as strings', function () {
+    [$anna, $bruno] = collect(['Anna', 'Bruno'])->map(fn ($name) => Player::create(['name' => $name]));
+
+    $this->postJson('/api/v1/tools/machiavelli/games', [
+        'winner_id' => (string) $anna->id,
+        'players' => [
+            ['id' => (string) $anna->id, 'points' => '7'],
+            ['id' => (string) $bruno->id, 'points' => '12'],
+        ],
+    ])->assertCreated()
+        ->assertJsonPath('data.players.0.points', null)
+        ->assertJsonPath('data.players.1.points', 12);
 });

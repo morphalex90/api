@@ -57,7 +57,7 @@ final class PlayerController extends Controller
             'name' => ['required', 'string', 'max:50', Rule::unique(Player::class, 'name')],
         ]);
 
-        $player = Player::create(['name' => mb_trim($validated['name'])]);
+        $player = Player::create(['name' => $validated['name']]);
 
         return response()->json(['data' => $this->format($player)], 201);
     }
@@ -71,7 +71,7 @@ final class PlayerController extends Controller
             'name' => ['required', 'string', 'max:50', Rule::unique(Player::class, 'name')->ignore($player->id)],
         ]);
 
-        $player->update(['name' => mb_trim($validated['name'])]);
+        $player->update(['name' => $validated['name']]);
 
         return response()->json(['data' => $this->format($player)]);
     }

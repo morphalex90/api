@@ -11,12 +11,12 @@ use Illuminate\Support\Facades\Route;
 // TOOLS
 
 Route::group(['prefix' => 'v1'], function () {
-    Route::group(['prefix' => 'tools', 'middleware' => 'cors:tools'], function () {
+    Route::group(['prefix' => 'tools', 'middleware' => ['cors:tools', 'throttle:tools']], function () {
 
-        Route::post('star', [StarController::class, 'store']); // Create new star - POST api/v1/tools/star
+        Route::post('star', [StarController::class, 'store'])->middleware('throttle:tools-star'); // Create new star - POST api/v1/tools/star
         Route::get('average_star', [StarController::class, 'averageStar']); // Return average value - GET api/v1/tools/average_star
 
-        Route::post('scans', [ScanController::class, 'store']);
+        Route::post('scans', [ScanController::class, 'store'])->middleware('throttle:tools-scan');
         Route::get('scans/{scan_uuid}', [ScanController::class, 'show']);
         Route::get('scans/{scan_uuid}/step_links', [ScanController::class, 'stepLinks']);
         Route::get('scans/{scan_uuid}/step_images', [ScanController::class, 'stepImages']);

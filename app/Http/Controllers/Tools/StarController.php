@@ -6,43 +6,36 @@ namespace App\Http\Controllers\Tools;
 
 use App\Http\Controllers\Controller;
 use App\Models\Tools\Star;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 final class StarController extends Controller
 {
     /**
-     * Store a newly created resource in storage.
+     * Store a vote, one per IP address (enforced by a unique index).
      */
-    public function store(Request $request)
+    public function store(Request $request): JsonResponse
     {
-        $request->validate([
-            'vote' => 'required|numeric|min:1|max:5',
+        $validated = $request->validate([
+            'vote' => ['required', 'integer', 'between:1,5'],
         ]);
 
-        $vote = Star::where('ip_address', $request->ip())->first();
-        if ($vote === null) {
-            Star::create([
-                'vote' => $request->get('vote'),
-                'ip_address' => $request->ip(),
-            ]);
+        $star = Star::createOrFirst(
+            ['ip_address' => $request->ip()],
+            ['vote' => (int) $validated['vote']],
+        );
 
-            // Mail to myself
-            // $headers = "MIME-Version: 1.0" . "\r\n";
-            // $headers .= "Content-type:text/html;charset=UTF-8" . "\r\n";
-            // $headers .= 'From: Info <info@morpheus90.com>' . "\r\n";
-            // $content = 'Stars: ' . $star->vote . '<br>';
-            // mail('piero.nanni@gmail.com', 'Tools By Piero Nanni - New Vote', $content, $headers);
-
-            return response()->json(['message' => 'Thank you for the feedback!']);
+        if (! $star->wasRecentlyCreated) {
+            return response()->json(['message' => 'You already voted'], 403);
         }
 
-        return response()->json(['message' => 'You already voted'], 403);
+        return response()->json(['message' => 'Thank you for the feedback!']);
     }
 
     /**
      * Get the average value.
      */
-    public function averageStar()
+    public function averageStar(): JsonResponse
     {
         return response()->json([
             'count' => Star::count(),

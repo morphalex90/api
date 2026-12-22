@@ -105,6 +105,13 @@ final class GameController extends Controller
             'players.*.points' => ['nullable', 'integer', 'min:0', 'max:9999'],
         ]);
 
+        // The "integer" rule also accepts numeric strings: normalize so the strict comparisons below hold.
+        $validated['winner_id'] = (int) $validated['winner_id'];
+        $validated['players'] = array_map(fn (array $player): array => [
+            'id' => (int) $player['id'],
+            'points' => isset($player['points']) ? (int) $player['points'] : null,
+        ], $validated['players']);
+
         validator($validated, [])->after(function (Validator $validator) use ($validated): void {
             if (! in_array($validated['winner_id'], array_column($validated['players'], 'id'), true)) {
                 $validator->errors()->add('winner_id', 'The winner must be one of the players.');
