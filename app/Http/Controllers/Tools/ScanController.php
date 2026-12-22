@@ -5,171 +5,123 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Tools;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Tools\StoreScanRequest;
 use App\Models\Tools\Scan;
+use App\Services\Tools\PageFetcher;
 use DOMDocument;
 use DOMElement;
 use DOMXPath;
-use Illuminate\Http\Request;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
-use SimpleXMLElement;
 
+/**
+ * SEO scanner. Every step endpoint returns plain data only (never HTML):
+ * the front-end is responsible for rendering and escaping.
+ */
 final class ScanController extends Controller
 {
+    private const CACHE_MINUTES = 10;
+
+    /** Limits outgoing requests made while checking og:image / twitter:image. */
+    private const MAX_IMAGE_CHECKS = 5;
+
+    public function __construct(private readonly PageFetcher $fetcher) {}
+
     /**
-     * Store a newly created resource in storage.
+     * Fetch the page once and create the scan.
      */
-    public function store(Request $request)
+    public function store(StoreScanRequest $request): JsonResponse
     {
-        $rules = [
-            'url' => 'required|url',
-            'auth_username' => 'nullable|string',
-            'auth_password' => 'nullable|string',
-        ];
-        $validator = Validator::make($request->all(), $rules);
+        $url = $request->string('url')->toString();
+        $basicAuth = $request->basicAuth();
+        $response = $this->fetcher->get($url, $basicAuth);
 
-        if ($validator->fails()) {
-            return response()->json(['message' => $validator->errors()->all()], 422);
-        }
-
-        $page = $this->fetchPage(
-            $request->get('url'),
-            $request->get('auth_username'),
-            $request->get('auth_password'),
-        );
-
-        if ($page === false) {
+        if ($response === null || $response['status'] !== 200) {
             return response()->json(['message' => 'Page is not reachable'], 404);
         }
 
         $uuid = (string) Str::uuid();
 
-        $scan = Scan::create([
-            'url' => $request->get('url'),
+        Scan::create([
+            'url' => $url,
             'uuid' => $uuid,
             'ip_address' => $request->ip(),
         ]);
 
-        // Prime the cache so the first step does not refetch the page.
-        Cache::put($this->cacheKey($uuid), $page, now()->addMinutes(10));
+        // Prime the cache so the step endpoints do not refetch the page.
+        // Credentials are only kept encrypted, and only as long as the cached page.
+        Cache::put($this->cacheKey($uuid), [
+            'html' => $response['body'],
+            'url' => $response['url'],
+            'auth' => $basicAuth === null ? null : Crypt::encrypt($basicAuth),
+        ], now()->addMinutes(self::CACHE_MINUTES));
 
-        return response()->json(['uuid' => $uuid], 200);
+        return response()->json(['uuid' => $uuid]);
     }
 
-    /**
-     * Display the specified resource.
-     */
-    public function show($uuid)
+    public function show(string $scan_uuid): JsonResponse
     {
-        $scan = Scan::where('uuid', $uuid)->select('url', 'created_at')->first();
+        $scan = Scan::where('uuid', $scan_uuid)->select('url', 'created_at')->first();
 
-        if ($scan !== null) {
-            return response()->json(['scan' => $scan], 200);
+        if ($scan === null) {
+            return response()->json(['message' => 'Scan not found'], 404);
         }
 
-        return response()->json(['message' => 'Scan not found'], 404);
-
+        return response()->json(['scan' => $scan]);
     }
 
-    public function stepLinks($scan_uuid)
+    public function stepLinks(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
+        $page = $this->getPage($scan_uuid);
         $output = [];
-        $count = 0;
 
-        if ($info !== false) {
+        if ($page !== null) {
+            foreach ($page['dom']->getElementsByTagName('a') as $link) {
+                $titleAttribute = $link->getAttribute('title');
+                $text = mb_trim($link->textContent);
+                $image = '';
 
-            $links = $info['dom']->getElementsByTagName('a');
-
-            foreach ($links as $link) {
-
-                $class = $title = '';
-
-                $href = $link->getAttribute('href');
-                $rel = $link->getAttribute('rel');
-
-                // add base url in case the link does not have it
-                if (mb_strpos($href, $info['base_url']) === false) { // base url non found
-                    if (! filter_var($href, FILTER_VALIDATE_URL)) { // is not an url
-                        $href = $info['base_url'] . $href;
+                if ($text === '') {
+                    $img = $link->getElementsByTagName('img')->item(0);
+                    if ($img !== null) {
+                        $image = PageFetcher::absoluteUrl($page['url'], $img->getAttribute('src'));
                     }
-                }
-
-                // internal text
-                $internalText = '';
-                $titolo = $link->getAttribute('title');
-
-                if (mb_trim($link->nodeValue) === '') { // if there is no text inside, search for images or other (using trim function because there might be spaces or tabs)
-
-                    $img['title'] = '';
-                    $img['src'] = '';
-
-                    if ($link->childNodes->length > 1) { // loop inside the child only if there is content
-                        foreach ($link->childNodes as $child) {
-                            // echo '<pre>'.print_r($child,1).'</pre>';
-                            if ($child->nodeName === 'img') { // get the src only for the images
-                                $img['src'] = $child->getAttribute('src');
-                                break;
-                            }
-                        }
-                    }
-
-                    if ($img['src'] !== '') {
-                        $image_path = (mb_strpos($img['src'], $info['base_url']) !== false ? $img['src'] : $info['base_url'] . $img['src']); // add base url in case the image does not have it
-                        $internalText = '<a href="' . $image_path . '" target="_blank" title="Open image"><img src="' . $image_path . '" style="max-width:200px;"></a>';
-                    }
-                } else { // the internal text is text
-                    $internalText = $link->nodeValue;
-                }
-
-                if ($titolo === '') {
-                    $class = 'notitle';
-                    $title = 'Missing title tag';
                 }
 
                 $output[] = [
-                    'error_class' => $class,
-                    'title' => $title,
-                    'title_attribute' => $titolo,
-                    'href' => $href,
-                    'internal_text' => $internalText,
+                    'error_class' => $titleAttribute === '' ? 'notitle' : '',
+                    'title' => $titleAttribute === '' ? 'Missing title tag' : '',
+                    'title_attribute' => $titleAttribute,
+                    'href' => PageFetcher::absoluteUrl($page['url'], $link->getAttribute('href')),
+                    'internal_text' => $text,
+                    'image' => $image,
                     'target' => $link->getAttribute('target'),
-                    'rel' => $rel,
+                    'rel' => $link->getAttribute('rel'),
                     'class' => $link->getAttribute('class'),
                     'id' => $link->getAttribute('id'),
-
                 ];
             }
-
-            $count = $links->length;
         }
 
-        return response()->json(['count' => $count, 'response' => $output]);
+        return response()->json(['count' => count($output), 'response' => $output]);
     }
 
-    public function stepImages($scan_uuid)
+    public function stepImages(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
+        $page = $this->getPage($scan_uuid);
         $output = [];
-        $count = 0;
 
-        if ($info !== false) {
-            $imgs = $info['dom']->getElementsByTagName('img');
-
-            foreach ($imgs as $img) {
-                $class = $titolo = $href = '';
-                if ($img->getAttribute('alt') === '') {
-                    $class = 'noalt';
-                    $titolo = 'Missing alt tag';
-                }
-                $href = $img->getAttribute('src');
+        if ($page !== null) {
+            foreach ($page['dom']->getElementsByTagName('img') as $img) {
+                $missingAlt = $img->getAttribute('alt') === '';
 
                 $output[] = [
-                    'error_class' => $class,
-                    'error_title' => $titolo,
-                    'image' => (mb_stripos($href, $info['base_url']) !== false ? $href : $info['base_url'] . $href),
-                    'data_scr' => $img->getAttribute('data-src'),
+                    'error_class' => $missingAlt ? 'noalt' : '',
+                    'error_title' => $missingAlt ? 'Missing alt tag' : '',
+                    'image' => PageFetcher::absoluteUrl($page['url'], $img->getAttribute('src')),
+                    'data_src' => $img->getAttribute('data-src'),
                     'alt' => $img->getAttribute('alt'),
                     'title' => $img->getAttribute('title'),
                     'height' => $img->getAttribute('height'),
@@ -178,248 +130,175 @@ final class ScanController extends Controller
                     'id' => $img->getAttribute('id'),
                 ];
             }
-
-            $count = $imgs->length;
         }
 
-        return response()->json(['count' => $count, 'response' => $output]);
+        return response()->json(['count' => count($output), 'response' => $output]);
     }
 
-    public function stepHeadings($scan_uuid)
+    public function stepHeadings(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
+        $page = $this->getPage($scan_uuid);
         $output = [];
-        $count_headings = 0;
 
-        if ($info !== false) {
+        if ($page !== null) {
+            $xpath = new DOMXPath($page['dom']);
 
-            $headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
-
-            foreach ($headings as $heading) {
-                $temps = $info['dom']->getElementsByTagName($heading);
-                foreach ($temps as $temp) {
-                    $output[] = [
-                        'type' => mb_strtoupper($heading),
-                        'text' => $temp->nodeValue,
-                        'class' => $temp->getAttribute('class'),
-                        'id' => $temp->getAttribute('id'),
-                    ];
-                    $count_headings++;
+            // Document order, not grouped by level, so the outline reads top to bottom.
+            foreach ($xpath->query('//h1|//h2|//h3|//h4|//h5|//h6') ?: [] as $heading) {
+                if (! $heading instanceof DOMElement) {
+                    continue;
                 }
+
+                $output[] = [
+                    'type' => mb_strtoupper($heading->nodeName),
+                    'text' => mb_trim($heading->textContent),
+                    'class' => $heading->getAttribute('class'),
+                    'id' => $heading->getAttribute('id'),
+                ];
             }
         }
 
-        return response()->json(['count' => $count_headings, 'response' => $output]);
+        return response()->json(['count' => count($output), 'response' => $output]);
     }
 
-    public function stepMeta($scan_uuid)
+    public function stepMeta(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
+        $page = $this->getPage($scan_uuid);
         $output = [];
-        $count_meta = 0;
 
-        if ($info !== false) {
+        if ($page !== null) {
+            $imageChecks = 0;
+            $baseUrl = $this->baseUrl($page['url']);
 
-            $metas = $info['dom']->getElementsByTagName('meta');
-            foreach ($metas as $meta) {
+            foreach ($page['dom']->getElementsByTagName('meta') as $meta) {
+                $type = $this->metaType($meta);
 
-                $record = [];
-
-                if ($meta->getAttribute('property') !== '') {
-                    $record['property'] = $meta->getAttribute('property');
-                    $count_meta++;
+                if ($type === null) {
+                    continue;
                 }
 
-                if ($meta->getAttribute('name') !== '') {
-                    $record['name'] = $meta->getAttribute('name');
-                    $count_meta++;
+                $label = $type === 'charset' ? '' : $meta->getAttribute($type);
+                $content = $type === 'charset' ? $meta->getAttribute('charset') : $meta->getAttribute('content');
+                $color = '';
+
+                if ($label === 'theme-color') {
+                    $color = $content;
+                } elseif ($label === 'og:url' || $label === 'twitter:url') {
+                    $color = $content === $page['url'] || $content === $baseUrl . '/' ? 'green' : 'red';
+                } elseif (($label === 'og:image' || $label === 'twitter:image') && $imageChecks < self::MAX_IMAGE_CHECKS) {
+                    $imageChecks++;
+                    $color = $this->fetcher->isImage(PageFetcher::absoluteUrl($page['url'], $content)) ? 'green' : 'red';
                 }
 
-                if ($meta->getAttribute('itemprop') !== '') {
-                    $record['itemprop'] = $meta->getAttribute('itemprop');
-                    $count_meta++;
-                }
-
-                if ($meta->getAttribute('http-equiv') !== '') {
-                    $record['http-equiv'] = $meta->getAttribute('http-equiv');
-                    $count_meta++;
-                }
-
-                if ($meta->getAttribute('charset') !== '') {
-                    $record['charset'] = $meta->getAttribute('charset');
-                    $count_meta++;
-                }
-
-                if ($meta->getAttribute('charset') === '') {
-
-                    $overridden = 0;
-
-                    // themecolor, use the color for showing the span
-                    if ($meta->getAttribute('name') === 'theme-color') {
-                        $record['content'] = [
-                            'color' => $meta->getAttribute('content'),
-                            'content' => $meta->getAttribute('content'),
-                        ];
-                        $overridden = 1;
-                    }
-
-                    // check if og:url is correct
-                    if ($meta->getAttribute('property') === 'og:url') {
-                        $record['content'] = [
-                            'color' => ($meta->getAttribute('content') === $info['url'] || $meta->getAttribute('content') === $info['base_url'] . '/' ? 'green' : 'red'),
-                            'content' => $meta->getAttribute('content'),
-                        ];
-                        $overridden = 1;
-                    }
-
-                    // check if twitter:url is correct
-                    if ($meta->getAttribute('name') === 'twitter:url') {
-                        $record['content'] = [
-                            'color' => ($meta->getAttribute('content') === $info['url'] || $meta->getAttribute('content') === $info['base_url'] . '/' ? 'green' : 'red'),
-                            'content' => $meta->getAttribute('content'),
-                        ];
-
-                        $overridden = 1;
-                    }
-
-                    // check if og:image / twitter:image is correct
-                    if ($meta->getAttribute('property') === 'og:image' || $meta->getAttribute('name') === 'twitter:image') {
-                        $record['content'] = [
-                            'color' => (@getimagesize($meta->getAttribute('content')) ? 'green' : 'red'),
-                            'content' => $meta->getAttribute('content'),
-                        ];
-
-                        $overridden = 1;
-                    }
-
-                    // DEFAULT
-                    if (! $overridden) {
-                        $record['content'] = [
-                            'color' => '',
-                            'content' => $meta->getAttribute('content'),
-                        ];
-                    }
-
-                    $count_meta++;
-                }
-                $output[] = $record;
+                $output[] = [
+                    'type' => $type,
+                    'label' => $label,
+                    'content' => $content,
+                    'color' => $color,
+                ];
             }
         }
 
-        return response()->json(['count' => $count_meta, 'response' => $output]);
+        return response()->json(['count' => count($output), 'response' => $output]);
     }
 
-    public function stepRobots($scan_uuid)
+    public function stepRobots(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
-        $output = '';
+        $page = $this->getPage($scan_uuid);
 
-        if ($info !== false) {
-
-            $client = new \GuzzleHttp\Client(['http_errors' => false]);
-            if ($info['auth'] === 1) {
-                $response = $client->request('GET', $info['base_url'] . '/robots.txt', ['auth' => [$info['auth_username'], $info['auth_password']]]);
-            } else {
-                $response = $client->request('GET', $info['base_url'] . '/robots.txt', ['allow_redirects' => false]);
-            }
-            if ($response->getStatusCode() === 200) {
-                $robots = $response->getBody()->getContents();
-                $output .= ($robots !== '' ? '<pre>' . $robots . '</pre>' : 'Empty robots.txt');
-            } else {
-                $output .= 'Robots.txt not found (error ' . $response->getStatusCode() . ')';
-            }
+        if ($page === null) {
+            return response()->json(['response' => ['found' => false, 'status' => null, 'content' => '']]);
         }
 
-        return response()->json(['response' => $output]);
+        $response = $this->fetcher->get($this->baseUrl($page['url']) . '/robots.txt', $page['auth']);
+        $found = $response !== null && $response['status'] === 200;
+
+        return response()->json(['response' => [
+            'found' => $found,
+            'status' => $response['status'] ?? null,
+            'content' => $found ? $response['body'] : '',
+        ]]);
     }
 
-    public function stepSitemap($scan_uuid)
+    public function stepSitemap(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
-        $output = '';
+        $page = $this->getPage($scan_uuid);
 
-        if ($info !== false) {
-
-            $client = new \GuzzleHttp\Client(['http_errors' => false]);
-            if ($info['auth'] === 1) {
-                $response = $client->request('GET', $info['base_url'] . '/sitemap.xml', ['auth' => [$info['auth_username'], $info['auth_password']]]);
-            } else {
-                $response = $client->request('GET', $info['base_url'] . '/sitemap.xml', ['allow_redirects' => true]);
-            }
-
-            if ($response->getStatusCode() === 200) {
-                $sitemap_response = $response->getBody()->getContents();
-                $document = new DOMDocument;
-                $document->loadXML($sitemap_response);
-                $sitemap = $document->saveXML();
-
-                if ($sitemap !== null && $sitemap !== '<!--?xml version="1.0"?-->') {
-                    $xml = new SimpleXMLElement($sitemap);
-                    $print = (htmlentities($xml->asXML()));
-                    $output .= '<pre>' . str_replace('  ', '&nbsp;&nbsp;', $print) . '</pre>';
-                } else {
-                    $output .= 'Sitemap not found';
-                }
-            } else {
-                $output .= 'sitemap.xml not found (error ' . $response->getStatusCode() . ')';
-            }
+        if ($page === null) {
+            return response()->json(['response' => ['found' => false, 'status' => null, 'valid' => false, 'content' => '']]);
         }
 
-        return response()->json(['response' => $output]);
+        $response = $this->fetcher->get($this->baseUrl($page['url']) . '/sitemap.xml', $page['auth']);
+
+        if ($response === null || $response['status'] !== 200) {
+            return response()->json(['response' => [
+                'found' => false,
+                'status' => $response['status'] ?? null,
+                'valid' => false,
+                'content' => '',
+            ]]);
+        }
+
+        // libxml does not load external entities by default (no XXE); never pass LIBXML_NOENT here.
+        $document = new DOMDocument;
+        $document->preserveWhiteSpace = false;
+        $document->formatOutput = true;
+        $parsed = @$document->loadXML($response['body'], LIBXML_NONET);
+        $content = $parsed === true ? $document->saveXML() : false;
+
+        return response()->json(['response' => [
+            'found' => true,
+            'status' => $response['status'],
+            'valid' => $content !== false,
+            'content' => $content !== false ? $content : $response['body'],
+        ]]);
     }
 
-    public function stepOthers($scan_uuid)
+    public function stepOthers(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
+        $page = $this->getPage($scan_uuid);
         $output = [];
-        $count_others = 0;
 
-        if ($info !== false) {
+        if ($page !== null) {
+            foreach ($page['dom']->getElementsByTagName('link') as $link) {
+                $rel = mb_strtolower($link->getAttribute('rel'));
 
-            $linksCanonical = $info['dom']->getElementsByTagName('link');
-
-            foreach ($linksCanonical as $linkCanonical) {
-                if ($linkCanonical->getAttribute('rel') === 'canonical') {
-                    $canonical = (mb_strpos($linkCanonical->getAttribute('href'), $info['url']) !== false ? $linkCanonical->getAttribute('href') : $info['base_url'] . $linkCanonical->getAttribute('href'));
+                if ($rel === 'canonical') {
+                    $canonical = PageFetcher::absoluteUrl($page['url'], $link->getAttribute('href'));
 
                     $output[] = [
                         'type' => 'Canonical',
                         'value' => $canonical,
-                        'color' => ($canonical === $info['url'] || $canonical === $info['url'] . '/' ? 'green' : 'red'),
+                        'color' => $canonical === $page['url'] || $canonical === $page['url'] . '/' ? 'green' : 'red',
                     ];
-                    $count_others++;
                 }
 
-                if ($linkCanonical->getAttribute('rel') === 'alternate' && $linkCanonical->getAttribute('hreflang') !== '') {
+                if ($rel === 'alternate' && $link->getAttribute('hreflang') !== '') {
                     $output[] = [
-                        'type' => 'Hreflang (' . $linkCanonical->getAttribute('hreflang') . ')',
-                        'value' => $linkCanonical->getAttribute('href'),
+                        'type' => 'Hreflang (' . $link->getAttribute('hreflang') . ')',
+                        'value' => PageFetcher::absoluteUrl($page['url'], $link->getAttribute('href')),
                         'color' => '',
                     ];
-                    $count_others++;
                 }
             }
         }
 
-        return response()->json(['count' => $count_others, 'response' => $output]);
+        return response()->json(['count' => count($output), 'response' => $output]);
     }
 
-    public function stepStructuredData($scan_uuid)
+    public function stepStructuredData(string $scan_uuid): JsonResponse
     {
-        $info = $this->getPage($scan_uuid);
+        $page = $this->getPage($scan_uuid);
         $output = [];
-        $count_structured_data = 0;
 
-        if ($info !== false) {
-
+        if ($page !== null) {
             // JSON-LD: <script type="application/ld+json">
-            $scripts = $info['dom']->getElementsByTagName('script');
-            foreach ($scripts as $script) {
+            foreach ($page['dom']->getElementsByTagName('script') as $script) {
                 if (mb_strtolower($script->getAttribute('type')) !== 'application/ld+json') {
                     continue;
                 }
 
-                $raw = mb_trim($script->nodeValue);
+                $raw = mb_trim($script->textContent);
                 if ($raw === '') {
                     continue;
                 }
@@ -433,28 +312,46 @@ final class ScanController extends Controller
                     'valid' => $valid,
                     'value' => $valid ? $decoded : $raw,
                 ];
-                $count_structured_data++;
             }
 
             // Microdata: elements declaring an itemscope with an itemtype
-            $xpath = new DOMXPath($info['dom']);
-            foreach ($xpath->query('//*[@itemscope][@itemtype]') as $node) {
+            $xpath = new DOMXPath($page['dom']);
+            foreach ($xpath->query('//*[@itemscope][@itemtype]') ?: [] as $node) {
+                if (! $node instanceof DOMElement) {
+                    continue;
+                }
+
                 $properties = [];
-                foreach ($xpath->query('.//*[@itemprop]', $node) as $prop) {
-                    $properties[$prop->getAttribute('itemprop')] = $this->microdataValue($prop);
+                foreach ($xpath->query('.//*[@itemprop]', $node) ?: [] as $prop) {
+                    if ($prop instanceof DOMElement) {
+                        $properties[$prop->getAttribute('itemprop')] = $this->microdataValue($prop);
+                    }
                 }
 
                 $output[] = [
                     'type' => 'Microdata',
-                    'schema' => array_filter([$node->getAttribute('itemtype')]),
+                    'schema' => $node->getAttribute('itemtype') !== '' ? [$node->getAttribute('itemtype')] : [],
                     'valid' => true,
                     'value' => $properties,
                 ];
-                $count_structured_data++;
             }
         }
 
-        return response()->json(['count' => $count_structured_data, 'response' => $output]);
+        return response()->json(['count' => count($output), 'response' => $output]);
+    }
+
+    /**
+     * Which attribute identifies a meta tag, or null for tags with none of them.
+     */
+    private function metaType(DOMElement $meta): ?string
+    {
+        foreach (['property', 'name', 'itemprop', 'http-equiv', 'charset'] as $attribute) {
+            if ($meta->getAttribute($attribute) !== '') {
+                return $attribute;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -471,6 +368,10 @@ final class ScanController extends Controller
 
         $items = $decoded['@graph'] ?? $decoded;
 
+        if (! is_array($items)) {
+            return [];
+        }
+
         if (! array_is_list($items)) {
             $items = [$items];
         }
@@ -478,7 +379,7 @@ final class ScanController extends Controller
         $types = [];
         foreach ($items as $item) {
             if (is_array($item) && isset($item['@type'])) {
-                $types = array_merge($types, (array) $item['@type']);
+                $types = array_merge($types, array_filter((array) $item['@type'], is_string(...)));
             }
         }
 
@@ -497,95 +398,62 @@ final class ScanController extends Controller
             'a', 'area', 'link' => $node->getAttribute('href'),
             'object' => $node->getAttribute('data'),
             'data', 'meter' => $node->getAttribute('value'),
-            'time' => $node->getAttribute('datetime') !== '' ? $node->getAttribute('datetime') : mb_trim($node->nodeValue),
-            default => mb_trim($node->nodeValue),
+            'time' => $node->getAttribute('datetime') !== '' ? $node->getAttribute('datetime') : mb_trim($node->textContent),
+            default => mb_trim($node->textContent),
         };
     }
 
     /**
-     * Resolve the scan's page once and parse it into a DOM document.
+     * Load the scan's page (from cache, or fetched again once it expired) and parse it.
      *
-     * The fetched HTML is cached per scan so the multiple step endpoints do
-     * not each trigger a fresh HTTP request to the target site.
-     *
-     * @return array{auth: int, auth_username: ?string, auth_password: ?string, base_url: string, dom: DOMDocument, url: string}|false
+     * @return array{dom: DOMDocument, url: string, auth: array{0: string, 1: string}|null}|null
      */
-    private function getPage(string $scan_uuid): array|false
+    private function getPage(string $scan_uuid): ?array
     {
-        $scan = Scan::where('uuid', $scan_uuid)->select('url')->first();
-
-        if ($scan === null) {
-            return false;
-        }
-
         $cacheKey = $this->cacheKey($scan_uuid);
-        $page = Cache::get($cacheKey);
 
-        if ($page === null) {
-            $page = $this->fetchPage($scan->url);
+        /** @var array{html: string, url: string, auth: string|null}|null $cached */
+        $cached = Cache::get($cacheKey);
 
-            if ($page === false) {
-                return false;
+        if ($cached === null) {
+            $scan = Scan::where('uuid', $scan_uuid)->select('url')->first();
+
+            if ($scan === null) {
+                return null;
             }
 
-            Cache::put($cacheKey, $page, now()->addMinutes(10));
+            $response = $this->fetcher->get($scan->url);
+
+            if ($response === null || $response['status'] !== 200) {
+                return null;
+            }
+
+            $cached = ['html' => $response['body'], 'url' => $response['url'], 'auth' => null];
+            Cache::put($cacheKey, $cached, now()->addMinutes(self::CACHE_MINUTES));
         }
 
         $dom = new DOMDocument;
-        @$dom->loadHTML(mb_encode_numericentity($page['html'], [0x80, 0x10FFFF, 0, ~0], 'UTF-8'));
+        @$dom->loadHTML(mb_encode_numericentity($cached['html'], [0x80, 0x10FFFF, 0, ~0], 'UTF-8'), LIBXML_NONET);
 
-        return [
-            'auth' => $page['auth'],
-            'auth_username' => $page['auth_username'],
-            'auth_password' => $page['auth_password'],
-            'base_url' => $page['base_url'],
-            'dom' => $dom,
-            'url' => $page['url'],
-        ];
+        /** @var array{0: string, 1: string}|null $auth */
+        $auth = $cached['auth'] === null ? null : Crypt::decrypt($cached['auth']);
+
+        return ['dom' => $dom, 'url' => $cached['url'], 'auth' => $auth];
+    }
+
+    private function baseUrl(string $url): string
+    {
+        $parts = parse_url($url);
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+
+        return ($parts['scheme'] ?? 'https') . '://' . ($parts['host'] ?? '') . $port;
     }
 
     /**
-     * Fetch the raw page HTML and metadata. Returns a cacheable array (no DOM,
-     * which is not serializable) or false when the page is not reachable.
-     *
-     * @return array{auth: int, auth_username: ?string, auth_password: ?string, base_url: string, html: string, url: string}|false
+     * Versioned: the cached payload shape changed (credentials are now encrypted).
      */
-    private function fetchPage(string $url, ?string $authUsername = null, ?string $authPassword = null): array|false
-    {
-        $site = parse_url($url);
-
-        if (! isset($site['scheme'], $site['host'])) {
-            return false;
-        }
-
-        $base_url = $site['scheme'] . '://' . $site['host'];
-
-        $client = new \GuzzleHttp\Client(['http_errors' => false]);
-
-        if (filled($authUsername) && filled($authPassword)) {
-            $response = $client->request('GET', $url, ['auth' => [$authUsername, $authPassword]]);
-            $auth = 1;
-        } else {
-            $response = $client->request('GET', $url, ['allow_redirects' => false]);
-            $auth = 0;
-        }
-
-        if ($response->getStatusCode() !== 200) {
-            return false;
-        }
-
-        return [
-            'auth' => $auth,
-            'auth_username' => $authUsername,
-            'auth_password' => $authPassword,
-            'base_url' => $base_url,
-            'html' => $response->getBody()->getContents(),
-            'url' => $url,
-        ];
-    }
-
     private function cacheKey(string $scan_uuid): string
     {
-        return 'tools:scan:' . $scan_uuid . ':page';
+        return 'tools:scan:' . $scan_uuid . ':page:v2';
     }
 }

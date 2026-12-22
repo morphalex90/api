@@ -14,6 +14,8 @@ use Symfony\Component\HttpFoundation\Response;
 /**
  * Requires the shared Machiavelli PIN in the X-Machiavelli-Pin header.
  * After too many wrong PINs from the same IP, further attempts are blocked for a while.
+ * A global cap on wrong PINs (all IPs together) stops distributed brute force; the
+ * trade-off is that while it is tripped everyone is locked out until it expires.
  */
 final class MachiavelliPin
 {
@@ -21,8 +23,14 @@ final class MachiavelliPin
 
     public const LOCKOUT_SECONDS = 900;
 
+    public const GLOBAL_MAX_FAILED_ATTEMPTS = 100;
+
+    public const GLOBAL_LOCKOUT_SECONDS = 3600;
+
     /** How long a verified PIN skips the (deliberately slow) bcrypt check. */
     public const VERIFIED_CACHE_SECONDS = 600;
+
+    private const GLOBAL_LIMITER_KEY = 'machiavelli-pin:global';
 
     /**
      * Handle an incoming request.
@@ -39,17 +47,20 @@ final class MachiavelliPin
 
         $limiterKey = 'machiavelli-pin:' . $request->ip();
 
-        if (RateLimiter::tooManyAttempts($limiterKey, self::MAX_FAILED_ATTEMPTS)) {
-            $retryAfter = RateLimiter::availableIn($limiterKey);
+        foreach ([$limiterKey => self::MAX_FAILED_ATTEMPTS, self::GLOBAL_LIMITER_KEY => self::GLOBAL_MAX_FAILED_ATTEMPTS] as $key => $maxAttempts) {
+            if (RateLimiter::tooManyAttempts($key, $maxAttempts)) {
+                $retryAfter = RateLimiter::availableIn($key);
 
-            return response()->json(['message' => 'Too many wrong PINs.', 'retry_after' => $retryAfter], 429)
-                ->header('Retry-After', (string) $retryAfter);
+                return response()->json(['message' => 'Too many wrong PINs.', 'retry_after' => $retryAfter], 429)
+                    ->header('Retry-After', (string) $retryAfter);
+            }
         }
 
         $pin = (string) $request->header('X-Machiavelli-Pin', '');
 
         if ($pin === '' || ! $this->isValidPin($pin, $pinHash)) {
             RateLimiter::hit($limiterKey, self::LOCKOUT_SECONDS);
+            RateLimiter::hit(self::GLOBAL_LIMITER_KEY, self::GLOBAL_LOCKOUT_SECONDS);
 
             return response()->json(['message' => 'Invalid PIN.'], 401);
         }
